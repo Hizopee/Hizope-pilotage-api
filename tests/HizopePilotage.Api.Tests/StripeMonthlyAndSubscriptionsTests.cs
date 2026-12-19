@@ -104,4 +104,50 @@ public class StripeMonthlyAndSubscriptionsTests
 
         Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
     }
+
+    [Fact]
+    public async Task GetSubscriptions_IgnoresTestModeAndIntegrationPlans_InLive()
+    {
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var factory = CreateFactory(_ => Json($$"""
+        {
+            "data": [
+                { "id": "sub_1", "status": "active", "livemode": true, "created": {{now}}, "canceled_at": null,
+                  "items": { "data": [ { "quantity": 1, "price": { "unit_amount": 499, "nickname": "LoveList Premium mensuel", "recurring": { "interval": "month" } } } ] } },
+                { "id": "sub_2", "status": "active", "livemode": false, "created": {{now}}, "canceled_at": null,
+                  "items": { "data": [ { "quantity": 1, "price": { "unit_amount": 499, "nickname": "LoveList Premium mensuel", "recurring": { "interval": "month" } } } ] } },
+                { "id": "sub_3", "status": "active", "livemode": true, "created": {{now}}, "canceled_at": null,
+                  "items": { "data": [ { "quantity": 1, "price": { "unit_amount": 4990, "nickname": "LoveList Premium integration annuel", "recurring": { "interval": "year" } } } ] } }
+            ],
+            "has_more": false
+        }
+        """));
+        using var client = factory.CreateClient();
+
+        var body = await (await client.GetAsync("/api/stripe/lovelist/subscriptions")).Content.ReadFromJsonAsync<JsonElement>();
+
+        Assert.Equal(1, body.GetProperty("activeCount").GetInt32());
+        Assert.Single(body.GetProperty("plans").EnumerateArray());
+    }
+
+    [Fact]
+    public async Task GetSubscriptions_OnlyFakeData_ReturnsEmpty()
+    {
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var factory = CreateFactory(_ => Json($$"""
+        {
+            "data": [
+                { "id": "sub_3", "status": "active", "livemode": false, "created": {{now}}, "canceled_at": null,
+                  "items": { "data": [ { "quantity": 1, "price": { "unit_amount": 499, "nickname": "LoveList Premium mensuel", "recurring": { "interval": "month" } } } ] } }
+            ],
+            "has_more": false
+        }
+        """));
+        using var client = factory.CreateClient();
+
+        var body = await (await client.GetAsync("/api/stripe/lovelist/subscriptions")).Content.ReadFromJsonAsync<JsonElement>();
+
+        Assert.Equal(0, body.GetProperty("activeCount").GetInt32());
+        Assert.Empty(body.GetProperty("movements").EnumerateArray());
+    }
 }
