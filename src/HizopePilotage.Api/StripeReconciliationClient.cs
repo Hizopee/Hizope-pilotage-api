@@ -180,6 +180,7 @@ public class StripeReconciliationClient(HttpClient httpClient, IConfiguration co
             {
                 if (charge.GetProperty("status").GetString() != "succeeded") continue;
                 if (charge.GetProperty("currency").GetString() != "eur") continue;
+                if (!MatchesEnvironment(charge, environment)) continue;
                 var key = DateTimeOffset.FromUnixTimeSeconds(charge.GetProperty("created").GetInt64()).UtcDateTime.ToString("yyyy-MM");
                 if (!buckets.TryGetValue(key, out var b)) continue;
                 var fee = charge.TryGetProperty("balance_transaction", out var bt) && bt.ValueKind == JsonValueKind.Object
@@ -228,6 +229,8 @@ public class StripeReconciliationClient(HttpClient httpClient, IConfiguration co
 
             foreach (var sub in data.EnumerateArray())
             {
+                // Jamais de données de test dans la vue Production (et inversement).
+                if (!MatchesEnvironment(sub, environment)) continue;
                 var item = sub.GetProperty("items").GetProperty("data").EnumerateArray().FirstOrDefault();
                 if (item.ValueKind != JsonValueKind.Object) continue;
                 var price = item.GetProperty("price");
@@ -241,6 +244,8 @@ public class StripeReconciliationClient(HttpClient httpClient, IConfiguration co
                 DateTimeOffset? canceled = sub.TryGetProperty("canceled_at", out var ca) && ca.ValueKind == JsonValueKind.Number
                     ? DateTimeOffset.FromUnixTimeSeconds(ca.GetInt64())
                     : null;
+                // Offres de recette/intégration créées par erreur dans le compte live : ignorées en production.
+                if (environment == "live" && IsExcludedPlan(plan)) continue;
                 subs.Add((plan, unit, interval, quantity, sub.GetProperty("status").GetString()!,
                     DateTimeOffset.FromUnixTimeSeconds(sub.GetProperty("created").GetInt64()), canceled));
             }
@@ -298,6 +303,20 @@ public class StripeReconciliationClient(HttpClient httpClient, IConfiguration co
             Plans: plans,
             ActiveHistory: history,
             Movements: movements);
+    }
+
+    // Objet Stripe réellement du bon mode : livemode=true en production, false en test.
+    // Sans le champ (anciennes réponses), on ne filtre pas.
+    private static bool MatchesEnvironment(JsonElement stripeObject, string environment) =>
+        !stripeObject.TryGetProperty("livemode", out var lm) || lm.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
+        || lm.GetBoolean() == (environment == "live");
+
+    // Mots-clés (insensibles à la casse) des offres à ignorer en production. Configurable :
+    // Stripe:ExcludedPlanKeywords (liste) ; par défaut "integration", "test".
+    private bool IsExcludedPlan(string plan)
+    {
+        var keywords = configuration.GetSection("Stripe:ExcludedPlanKeywords").Get<string[]>() ?? ["integration", "test"];
+        return keywords.Any(k => !string.IsNullOrWhiteSpace(k) && plan.Contains(k, StringComparison.OrdinalIgnoreCase));
     }
 
     private async Task<JsonElement> GetStripeAsync(string apiKey, string path, CancellationToken ct)
