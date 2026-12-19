@@ -24,6 +24,10 @@ encaissés hors Stripe Connect (`GET/POST /api/reconciliation/cmicrolocks`), ré
   compte bancaire + solde disponible/en attente (`GET /api/stripe/lovelist/payouts`), logs
   applicatifs (`GET /api/logs/lovelist`, relaie `api/platform/logs` de LoveList-backend).
 
+`/api/stripe/{product}/monthly?months=12` donne l'encaissé par mois (EUR) et
+`/api/stripe/{product}/subscriptions` les abonnements Stripe (actifs par offre, nouveaux/résiliés
+du mois, historique 6 mois, mouvements) — clé restreinte avec « Subscriptions: Read ».
+
 `/api/stripe/{product}/payouts` marche aussi pour `cmicrolocks`. Les prochains produits
 ajouteront leur propre client (`XxxPlatformClient`) + leurs propres routes, sur le même
 modèle.

@@ -151,6 +151,155 @@ public class StripeReconciliationClient(HttpClient httpClient, IConfiguration co
             TotalPaid: payouts.Where(p => p.Status == "paid").Sum(p => p.Amount));
     }
 
+    /// <summary>
+    /// Encaissé par mois (UTC) sur les <paramref name="months"/> derniers mois, mois courant inclus
+    /// (EUR uniquement). Alimente le chiffre d'affaires par période du Pilotage.
+    /// </summary>
+    public async Task<StripeMonthly> GetMonthlyAsync(string product, string environment, int months = 12, CancellationToken ct = default)
+    {
+        var apiKey = KeyFor(product, environment);
+        months = Math.Clamp(months, 1, 24);
+        var now = DateTimeOffset.UtcNow;
+        var firstMonth = new DateTime(now.Year, now.Month, 1, 0, 0, 0, DateTimeKind.Utc).AddMonths(-(months - 1));
+        var feePercent = ServiceFeePercentFor(product);
+
+        var buckets = new Dictionary<string, (long Gross, int Count, long StripeFee)>();
+        for (var i = 0; i < months; i++) buckets[firstMonth.AddMonths(i).ToString("yyyy-MM")] = (0, 0, 0);
+
+        string? startingAfter = null;
+        var createdGte = new DateTimeOffset(firstMonth).ToUnixTimeSeconds();
+        for (var page = 0; page < 20; page++)
+        {
+            var query = $"limit=100&created[gte]={createdGte}&expand[]=data.balance_transaction"
+                + (startingAfter is null ? "" : $"&starting_after={Uri.EscapeDataString(startingAfter)}");
+            var body = await GetStripeAsync(apiKey, $"/v1/charges?{query}", ct);
+            var data = body.GetProperty("data");
+            if (data.GetArrayLength() == 0) break;
+
+            foreach (var charge in data.EnumerateArray())
+            {
+                if (charge.GetProperty("status").GetString() != "succeeded") continue;
+                if (charge.GetProperty("currency").GetString() != "eur") continue;
+                var key = DateTimeOffset.FromUnixTimeSeconds(charge.GetProperty("created").GetInt64()).UtcDateTime.ToString("yyyy-MM");
+                if (!buckets.TryGetValue(key, out var b)) continue;
+                var fee = charge.TryGetProperty("balance_transaction", out var bt) && bt.ValueKind == JsonValueKind.Object
+                    ? bt.GetProperty("fee").GetInt64()
+                    : 0L;
+                buckets[key] = (b.Gross + charge.GetProperty("amount").GetInt64() - charge.GetProperty("amount_refunded").GetInt64(), b.Count + 1, b.StripeFee + fee);
+            }
+
+            if (!body.GetProperty("has_more").GetBoolean()) break;
+            startingAfter = data[data.GetArrayLength() - 1].GetProperty("id").GetString();
+        }
+
+        var list = buckets.OrderBy(kv => kv.Key).Select(kv =>
+        {
+            var serviceFee = (long)Math.Round(kv.Value.Gross * feePercent / 100m, MidpointRounding.AwayFromZero);
+            return new StripeMonthTotal(
+                Month: kv.Key,
+                ChargesCount: kv.Value.Count,
+                GrossAmount: kv.Value.Gross / 100m,
+                ServiceFeeAmount: serviceFee / 100m,
+                StripeFeeAmount: kv.Value.StripeFee / 100m,
+                NetMargin: (serviceFee - kv.Value.StripeFee) / 100m);
+        }).ToList();
+
+        return new StripeMonthly(environment, now, feePercent, list);
+    }
+
+    /// <summary>
+    /// Abonnements Stripe du produit : actifs, par offre, nouveaux / résiliés du mois, historique
+    /// des abonnés actifs sur 6 mois et derniers mouvements. Clé restreinte : "Subscriptions: Read".
+    /// </summary>
+    public async Task<StripeSubscriptions> GetSubscriptionsAsync(string product, string environment, CancellationToken ct = default)
+    {
+        var apiKey = KeyFor(product, environment);
+        var now = DateTimeOffset.UtcNow;
+        var monthStart = new DateTimeOffset(now.Year, now.Month, 1, 0, 0, 0, TimeSpan.Zero);
+
+        var subs = new List<(string Plan, long UnitCents, string Interval, int Quantity, string Status, DateTimeOffset Created, DateTimeOffset? Canceled)>();
+        string? startingAfter = null;
+        for (var page = 0; page < 20; page++)
+        {
+            var query = "status=all&limit=100" + (startingAfter is null ? "" : $"&starting_after={Uri.EscapeDataString(startingAfter)}");
+            var body = await GetStripeAsync(apiKey, $"/v1/subscriptions?{query}", ct);
+            var data = body.GetProperty("data");
+            if (data.GetArrayLength() == 0) break;
+
+            foreach (var sub in data.EnumerateArray())
+            {
+                var item = sub.GetProperty("items").GetProperty("data").EnumerateArray().FirstOrDefault();
+                if (item.ValueKind != JsonValueKind.Object) continue;
+                var price = item.GetProperty("price");
+                var unit = price.TryGetProperty("unit_amount", out var ua) && ua.ValueKind == JsonValueKind.Number ? ua.GetInt64() : 0L;
+                var interval = price.TryGetProperty("recurring", out var rec) && rec.ValueKind == JsonValueKind.Object
+                    ? rec.GetProperty("interval").GetString() ?? "month"
+                    : "month";
+                var nickname = price.TryGetProperty("nickname", out var nn) && nn.ValueKind == JsonValueKind.String ? nn.GetString() : null;
+                var plan = string.IsNullOrWhiteSpace(nickname) ? $"{unit / 100m:0.00} € / {(interval == "year" ? "an" : "mois")}" : nickname!;
+                var quantity = item.TryGetProperty("quantity", out var q) && q.ValueKind == JsonValueKind.Number ? q.GetInt32() : 1;
+                DateTimeOffset? canceled = sub.TryGetProperty("canceled_at", out var ca) && ca.ValueKind == JsonValueKind.Number
+                    ? DateTimeOffset.FromUnixTimeSeconds(ca.GetInt64())
+                    : null;
+                subs.Add((plan, unit, interval, quantity, sub.GetProperty("status").GetString()!,
+                    DateTimeOffset.FromUnixTimeSeconds(sub.GetProperty("created").GetInt64()), canceled));
+            }
+
+            if (!body.GetProperty("has_more").GetBoolean()) break;
+            startingAfter = data[data.GetArrayLength() - 1].GetProperty("id").GetString();
+        }
+
+        static bool IsActive(string status) => status is "active" or "trialing" or "past_due";
+        static decimal Monthly(long unitCents, string interval, int quantity) =>
+            unitCents * quantity / 100m / (interval == "year" ? 12m : 1m);
+
+        var plans = subs.GroupBy(s => s.Plan).Select(g =>
+        {
+            var active = g.Where(s => IsActive(s.Status)).ToList();
+            var first = g.First();
+            return new StripePlan(
+                Plan: g.Key,
+                UnitAmount: first.UnitCents / 100m,
+                Interval: first.Interval,
+                ActiveCount: active.Sum(s => s.Quantity),
+                MonthlyRevenue: active.Sum(s => Monthly(s.UnitCents, s.Interval, s.Quantity)),
+                NewThisMonth: g.Count(s => s.Created >= monthStart),
+                CanceledThisMonth: g.Count(s => s.Canceled is { } c && c >= monthStart));
+        }).OrderByDescending(p => p.ActiveCount).ToList();
+
+        var history = new List<StripeActiveAtMonth>();
+        for (var i = 5; i >= 0; i--)
+        {
+            var start = monthStart.AddMonths(-i);
+            var end = start.AddMonths(1);
+            history.Add(new StripeActiveAtMonth(
+                start.ToString("yyyy-MM"),
+                subs.Where(s => s.Created < end && (s.Canceled is null || s.Canceled >= end)).Sum(s => s.Quantity)));
+        }
+
+        var movements = subs
+            .SelectMany(s =>
+            {
+                var m = new List<StripeMovement> { new(s.Created, s.Plan, "new") };
+                if (s.Canceled is { } c) m.Add(new StripeMovement(c, s.Plan, "canceled"));
+                return m;
+            })
+            .OrderByDescending(m => m.At)
+            .Take(10)
+            .ToList();
+
+        return new StripeSubscriptions(
+            Environment: environment,
+            UpdatedAt: now,
+            ActiveCount: plans.Sum(p => p.ActiveCount),
+            MonthlyRecurringRevenue: plans.Sum(p => p.MonthlyRevenue),
+            NewThisMonth: plans.Sum(p => p.NewThisMonth),
+            CanceledThisMonth: plans.Sum(p => p.CanceledThisMonth),
+            Plans: plans,
+            ActiveHistory: history,
+            Movements: movements);
+    }
+
     private async Task<JsonElement> GetStripeAsync(string apiKey, string path, CancellationToken ct)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, path);
@@ -286,3 +435,41 @@ public record StripePayouts(
     Dictionary<string, decimal> Pending,
     List<StripePayout> Payouts,
     decimal TotalPaid);
+
+public record StripeMonthTotal(
+    string Month,
+    int ChargesCount,
+    decimal GrossAmount,
+    decimal ServiceFeeAmount,
+    decimal StripeFeeAmount,
+    decimal NetMargin);
+
+public record StripeMonthly(
+    string Environment,
+    DateTimeOffset UpdatedAt,
+    decimal ServiceFeePercent,
+    List<StripeMonthTotal> Months);
+
+public record StripePlan(
+    string Plan,
+    decimal UnitAmount,
+    string Interval,
+    int ActiveCount,
+    decimal MonthlyRevenue,
+    int NewThisMonth,
+    int CanceledThisMonth);
+
+public record StripeActiveAtMonth(string Month, int ActiveCount);
+
+public record StripeMovement(DateTimeOffset At, string Plan, string Type);
+
+public record StripeSubscriptions(
+    string Environment,
+    DateTimeOffset UpdatedAt,
+    int ActiveCount,
+    decimal MonthlyRecurringRevenue,
+    int NewThisMonth,
+    int CanceledThisMonth,
+    List<StripePlan> Plans,
+    List<StripeActiveAtMonth> ActiveHistory,
+    List<StripeMovement> Movements);
