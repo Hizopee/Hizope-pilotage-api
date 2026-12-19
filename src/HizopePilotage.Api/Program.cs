@@ -173,6 +173,53 @@ app.MapGet("/api/stripe/{product}/payouts", async (
     }
 });
 
+// Encaissé par mois (EUR) : le Pilotage en déduit le chiffre d'affaires du mois / 3 mois / année.
+app.MapGet("/api/stripe/{product}/monthly", async (
+    string product, StripeReconciliationClient client, CancellationToken ct, string environment = "live", int months = 12) =>
+{
+    if (ValidateStripeQuery(product, environment) is { } invalid) return invalid;
+
+    try
+    {
+        return Results.Ok(await client.GetMonthlyAsync(product, environment, months, ct));
+    }
+    catch (InvalidOperationException ex)
+    {
+        return Results.Problem(title: "Clé Stripe non configurée", detail: ex.Message, statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
+    catch (HttpRequestException ex)
+    {
+        return Results.Problem(
+            title: "Stripe injoignable ou clé invalide",
+            detail: ex.Message,
+            statusCode: StatusCodes.Status502BadGateway);
+    }
+});
+
+// Abonnements premium (LoveList : solo / duo selon les prix Stripe). Gaia n'a pas de
+// facturation Stripe pour l'instant : le Pilotage affiche un état vide.
+app.MapGet("/api/stripe/{product}/subscriptions", async (
+    string product, StripeReconciliationClient client, CancellationToken ct, string environment = "live") =>
+{
+    if (ValidateStripeQuery(product, environment) is { } invalid) return invalid;
+
+    try
+    {
+        return Results.Ok(await client.GetSubscriptionsAsync(product, environment, ct));
+    }
+    catch (InvalidOperationException ex)
+    {
+        return Results.Problem(title: "Clé Stripe non configurée", detail: ex.Message, statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
+    catch (HttpRequestException ex)
+    {
+        return Results.Problem(
+            title: "Stripe injoignable ou clé invalide",
+            detail: ex.Message,
+            statusCode: StatusCodes.Status502BadGateway);
+    }
+});
+
 // Relais générique : /api/moderation/gaia/{chemin} -> Gaia /api/platform/moderation/{chemin}
 // (même méthode, même query string, même corps). Convient aux listes JSON comme aux flux
 // audio/vidéo (en-tête Range transmis pour pouvoir avancer dans un fichier).
